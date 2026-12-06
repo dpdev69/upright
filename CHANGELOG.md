@@ -4,13 +4,32 @@ All notable changes to Upright are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.1.3] - 2026-12-07
 
-### Changed
+### Fixed
 
-- The website now sends a strict Content-Security-Policy, HSTS and X-Frame-Options on every
-  page, with a fresh nonce per page so Cloudflare's bot check can run, and the pages.dev preview
-  host is marked noindex.
+- **Bluetooth mice (including Logitech Lift) could silently lose custom button mappings until
+  Reconnect All Mice was clicked (#27):**
+  - Upright now checks `getCidReporting` (`0x1B04` fn 2) and reapplies diversion automatically
+    when a Bluetooth mouse resumes sending HID input after an idle gap, on a 30 s health check
+    while the user is actively moving the pointer (never polling while idle), on battery refresh,
+    and when the menu bar panel or Mice pane opens.
+  - `0x1D4B` wireless status reports that set `request = 1` (software reconfiguration needed)
+    now trigger reconfiguration even when `status != 1`.
+  - Battery refreshes no longer swallow transport errors (`kIOReturnBadArgument`, timeouts), so
+    a Bluetooth handle that goes stale without a Mac sleep is detected and reopened.
+  - Interface recovery now backs off up to 30 s instead of giving up after 3 attempts (~4.2 s)
+    when macOS refuses reports on a stale handle, reopens direct Bluetooth handles that time out
+    repeatedly while the user is active, clears recovery state on device removal, and listens for
+    screen unlock (`com.apple.screenIsUnlocked`) as well as wake.
+  - Simulator-tested only; not yet verified on real Logitech Lift hardware.
+
+### Verified
+
+- The 1.1.2 Bluetooth reconnect fix, on a real MX Vertical: after the mouse was switched off
+  and on, the remapped buttons worked again without restarting Upright. Sleep and wake and the
+  receiver path are still untested on hardware. See
+  [docs/dev/HARDWARE-RESULTS.md](docs/dev/HARDWARE-RESULTS.md).
 
 ### Added
 
@@ -22,24 +41,6 @@ All notable changes to Upright are listed here. The format follows
   adding WebPage structured data with publish and modified dates.
 - The website footer now links the comparison pages, the MX Vertical page and the MX Master 3S
   page on every page.
-
-### Changed
-
-- The first-launch instructions on the website, in `INSTALL.md` and in the README now lead with
-  System Settings → Privacy & Security → Open Anyway for macOS 15 and later. Right-click → Open
-  stays as the way on macOS 13 and 14.
-
-## [1.1.3] - unreleased
-
-### Verified
-
-- The 1.1.2 Bluetooth reconnect fix, on a real MX Vertical: after the mouse was switched off
-  and on, the remapped buttons worked again without restarting Upright. Sleep and wake and the
-  receiver path are still untested on hardware. See
-  [docs/dev/HARDWARE-RESULTS.md](docs/dev/HARDWARE-RESULTS.md).
-
-### Added
-
 - An [MX Master 3S on Mac without Logi Options+](https://upright.hellobasalt.dev/mx-master-3s-mac-without-options)
   page on the website. It says plainly that the MX Master 3S entry is built from published data
   and untested on hardware, lists what Upright does and doesn't do for the mouse, and is linked
@@ -53,6 +54,12 @@ All notable changes to Upright are listed here. The format follows
 
 ### Changed
 
+- The website now sends a strict Content-Security-Policy, HSTS and X-Frame-Options on every
+  page, with a fresh nonce per page so Cloudflare's bot check can run, and the pages.dev preview
+  host is marked noindex.
+- The first-launch instructions on the website, in `INSTALL.md` and in the README now lead with
+  System Settings → Privacy & Security → Open Anyway for macOS 15 and later. Right-click → Open
+  stays as the way on macOS 13 and 14.
 - The website is now served by Cloudflare Pages from `site/` on main. The GitHub Pages
   workflow and `site/CNAME` are gone.
 - Website links, canonical URLs and the sitemap now use addresses without `.html`

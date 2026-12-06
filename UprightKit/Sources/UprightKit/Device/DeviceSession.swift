@@ -210,7 +210,7 @@ public final class DeviceSession {
                 break
             }
         }
-        snapshot.battery = await device.battery()
+        snapshot.battery = try await device.readBattery()
         try await readDeviceInfo(into: &snapshot)
         self.snapshot = snapshot
         return snapshot
@@ -343,8 +343,35 @@ public final class DeviceSession {
         return failures
     }
 
-    public func refreshBattery() async {
-        guard let battery = await device.battery(previous: snapshot?.battery) else { return }
+    /// True while at least one diverted control is physically held down.
+    public var hasPressedControls: Bool { !tracker.pressed.isEmpty }
+
+    /// Checks `getCidReporting` for each control this session has diverted, returning false if
+    /// the mouse dropped its diversion or raw-XY reporting (for example after a silent
+    /// Bluetooth sleep/reconnect). Protocol errors on a control are treated as unverifiable,
+    /// while an unreachable device or closed transport throws.
+    public func isDiversionIntact() async throws -> Bool {
+        guard !divertedControls.isEmpty else { return true }
+        let reprog = ReprogControls(device: device)
+        for cid in divertedControls.sorted() {
+            let flags: ReportingFlags
+            do {
+                flags = try await reprog.reporting(for: cid)
+            } catch let error as HIDPPError where error.meansDeviceUnreachable || error == .transportClosed {
+                throw error
+            } catch {
+                continue
+            }
+            if !flags.contains(.diverted) { return false }
+            if rawXYControls.contains(cid), !flags.contains(.rawXYDiverted) { return false }
+        }
+        return true
+    }
+
+    /// Re-reads the battery level. Device errors are ignored, but a device that stopped
+    /// answering (or a closed transport) throws.
+    public func refreshBattery() async throws {
+        guard let battery = try await device.readBattery(previous: snapshot?.battery) else { return }
         snapshot?.battery = battery
     }
 
@@ -371,8 +398,8 @@ public final class DeviceSession {
         }
         guard message.function == 0 else { return false }
         if let wirelessStatusIndex, message.featureIndex == wirelessStatusIndex {
-            // [status, request, reason]; status 1 means the device just reconnected.
-            if message.parameters[0] == 1 {
+            // [status, request, reason]; status 1 = reconnection, request 1 = software reconfiguration needed.
+            if message.parameters[0] == 1 || message.parameters[1] == 1 {
                 appliedState.removeAll()
                 onReconfigurationNeeded?()
             }

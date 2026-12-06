@@ -595,6 +595,131 @@ final class MultiDeviceControllerTests: XCTestCase {
         await eventually("asleep") { isAsleep(hub, at: 1) }
     }
 
+    // MARK: Bluetooth diversion drift and stale handles
+
+    func testBluetoothInputResumedReappliesSilentlyLostDiversion() async {
+        let mouse = SimulatedDirect(profile: DeviceProfiles.lift, connection: .bluetooth)
+        let hub = makeHub(mouse) { _ in
+            EndpointConfiguration(divert: [KnownControl.back, KnownControl.forward])
+        }
+        let events = Recorder<ButtonEvent>()
+        hub.onButtonEvent = { events.append($0) }
+        hub.start()
+        let index = DeviceAddress.direct
+        await eventually("connected") { isConnected(hub, at: index) }
+        XCTAssertEqual(mouse.diverted, [KnownControl.back, KnownControl.forward])
+
+        // The Lift silently drops temporary diversion over BLE without sending 0x1D4B.
+        mouse.forgetDiversion()
+        XCTAssertTrue(mouse.diverted.isEmpty)
+
+        // Standard mouse movement arrives after an idle gap: Upright verifies and re-diverts.
+        mouse.simulateInputResumed()
+        await eventually("re-diverted after input resumed") {
+            mouse.diverted == [KnownControl.back, KnownControl.forward]
+        }
+
+        mouse.hold([KnownControl.back])
+        await eventually("press delivered") { events.count == 1 }
+        XCTAssertEqual(events.records.first, ButtonEvent(cid: KnownControl.back, phase: .press, source: hub.address(of: index)))
+    }
+
+    func testBluetoothHealthCheckReappliesSilentlyLostDiversionAndRespectsActivityGate() async {
+        let mouse = SimulatedDirect(profile: DeviceProfiles.lift, connection: .bluetooth)
+        var tuning = ControllerTuning.fastTests
+        tuning.bluetoothHealthCheckInterval = 0.1
+        var userActive = false
+        let hub = makeHub(mouse, tuning: tuning) { _ in
+            EndpointConfiguration(divert: [KnownControl.back, KnownControl.forward])
+        }
+        hub.shouldRunHealthCheck = { userActive }
+        hub.start()
+        let index = DeviceAddress.direct
+        await eventually("connected") { isConnected(hub, at: index) }
+        await hub.waitUntilIdle()
+
+        mouse.forgetDiversion()
+        let getReportingBefore = mouse.requestCount(feature: 0x1B04, function: 2)
+        await pause(0.35)
+        XCTAssertEqual(mouse.requestCount(feature: 0x1B04, function: 2), getReportingBefore, "idle gate prevents polling a sleeping mouse")
+        XCTAssertTrue(mouse.diverted.isEmpty)
+
+        userActive = true
+        await eventually("re-diverted once active") {
+            mouse.diverted == [KnownControl.back, KnownControl.forward]
+        }
+    }
+
+    func testBatteryRefreshDetectsStaleBluetoothHandle() async {
+        let mouse = SimulatedDirect(profile: DeviceProfiles.lift, connection: .bluetooth)
+        var tuning = ControllerTuning.fastTests
+        tuning.batteryRefreshInterval = 0.1
+        let hub = makeHub(mouse, tuning: tuning)
+        hub.start()
+        let index = DeviceAddress.direct
+        await eventually("connected") { isConnected(hub, at: index) }
+
+        mouse.sendError = Int32(bitPattern: 0xE000_02C2)
+        await eventually("failed via battery refresh") {
+            if case .failed = state(hub, at: index) { return true }
+            return false
+        }
+    }
+
+    func testConsecutiveTimeoutsOnDirectBluetoothReportUnresponsive() async {
+        let mouse = SimulatedDirect(profile: DeviceProfiles.lift, connection: .bluetooth)
+        var tuning = ControllerTuning.fastTests
+        tuning.probeTimeout = 0.08
+        tuning.retryBaseDelay = 0.03
+        tuning.retryMaxDelay = 0.05
+        let hub = makeHub(mouse, tuning: tuning)
+        let unresponsive = Recorder<DeviceAddress>()
+        hub.onEndpointUnresponsive = { unresponsive.append($0) }
+        hub.start()
+        let index = DeviceAddress.direct
+        await eventually("connected") { isConnected(hub, at: index) }
+
+        mouse.dropsRequests = true
+        hub.refresh()
+        await eventually("reported unresponsive", timeout: 5) { unresponsive.count >= 1 }
+        XCTAssertEqual(unresponsive.records.first, hub.address(of: index))
+        XCTAssertTrue(isAsleep(hub, at: index))
+    }
+
+    func testWirelessStatusReconfigureRequestTriggersReapply() async {
+        let mouse = SimulatedDirect(profile: DeviceProfiles.lift, connection: .bluetooth)
+        let hub = makeHub(mouse) { _ in
+            EndpointConfiguration(divert: [KnownControl.back, KnownControl.forward])
+        }
+        hub.start()
+        let index = DeviceAddress.direct
+        await eventually("connected") { isConnected(hub, at: index) }
+
+        // 0x1D4B with status 0, request 1 (software reconfiguration needed).
+        mouse.reportReconnect(status: 0, request: 1)
+        await eventually("re-diverted after request=1") {
+            mouse.diverted == [KnownControl.back, KnownControl.forward]
+        }
+    }
+
+    func testRefreshDeviceInfoReappliesSilentlyLostDiversion() async {
+        let mouse = SimulatedDirect(profile: DeviceProfiles.lift, connection: .bluetooth)
+        let hub = makeHub(mouse) { _ in
+            EndpointConfiguration(divert: [KnownControl.back, KnownControl.forward])
+        }
+        hub.start()
+        let index = DeviceAddress.direct
+        await eventually("connected") { isConnected(hub, at: index) }
+
+        mouse.forgetDiversion()
+        XCTAssertTrue(mouse.diverted.isEmpty)
+
+        hub.refreshDeviceInfo(at: nil)
+        await eventually("re-diverted on device info refresh") {
+            mouse.diverted == [KnownControl.back, KnownControl.forward]
+        }
+    }
+
     // MARK: Device actions
 
     func testEasySwitchOnBLeavesALone() async {

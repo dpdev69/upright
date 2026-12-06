@@ -15,6 +15,10 @@ public struct ControllerTuning: Hashable, Sendable {
     public var retryMaxDelayWithNotifications: TimeInterval = 300
     /// How often the battery level is re-read while connected (0 disables).
     public var batteryRefreshInterval: TimeInterval = 600
+    /// How often a connected Bluetooth mouse's button diversion is verified while active (0 disables).
+    public var bluetoothHealthCheckInterval: TimeInterval = 30
+    /// Minimum spacing between diversion checks triggered by input resume or health ticks.
+    public var diversionCheckMinInterval: TimeInterval = 5
     /// How long to listen for slot announcements when a receiver can't list its pairings.
     public var announcementWait: TimeInterval = 0.3
     /// Requests in flight per transport (D10). 1 until hardware shows receivers tolerate more.
@@ -94,6 +98,12 @@ public final class HIDPPLink {
     /// The pointer speed an endpoint keeps changed without being asked: adopted from a change
     /// made on that mouse, or stepped by `cycleDPI`. Only that mouse; nothing is broadcast.
     public var onDeviceDPIChange: ((DeviceAddress, Int?) -> Void)?
+    /// Gate for periodic Bluetooth health checks: returning false skips the tick (e.g. while
+    /// the user isn't moving the pointer, so an idle mouse stays asleep). Nil always allows.
+    public var shouldRunHealthCheck: (@MainActor () -> Bool)?
+    /// A direct-link endpoint timed out repeatedly without a transport error (possibly a
+    /// silently stale HID handle); the owner can decide whether to reopen the interface.
+    public var onEndpointUnresponsive: ((DeviceAddress) -> Void)?
     public var onLog: ((DeviceAddress?, String) -> Void)?
 
     /// Set by `shutdown()`. No further work runs afterwards.
@@ -145,6 +155,11 @@ public final class HIDPPLink {
         }
         client.onClose = { [weak self] in
             MainActorDelivery.run { self?.transportClosed() }
+        }
+        if let activity = transport as? HIDActivityReportingTransport {
+            activity.onInputResumed = { [weak self] in
+                MainActorDelivery.run { self?.inputResumed() }
+            }
         }
     }
 
@@ -412,6 +427,11 @@ public final class HIDPPLink {
         }
     }
 
+    private func inputResumed() {
+        guard canWork, !isReceiver else { return }
+        endpoints[DeviceAddress.direct]?.noteInputResumed()
+    }
+
     // MARK: Routing
 
     private func route(_ message: HIDPPMessage) {
@@ -584,6 +604,13 @@ extension HIDPPLink: EndpointHub {
     }
 
     var receiverNotificationsEnabled: Bool { notificationsEnabled }
+
+    var allowsHealthCheck: Bool { shouldRunHealthCheck?() ?? true }
+
+    func endpointDidStopAnswering(_ endpoint: EndpointController) {
+        guard endpoints[endpoint.address.index] === endpoint else { return }
+        onEndpointUnresponsive?(endpoint.address)
+    }
 
     func endpoint(_ endpoint: EndpointController, log text: String) {
         log(endpoint.address, text)

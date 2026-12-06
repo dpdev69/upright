@@ -94,7 +94,7 @@ final class DeviceManager: ObservableObject {
     private var openRetryTasks: [AnyHashable: Task<Void, Never>] = [:]
     private var started = false
     private var observers: [NSObjectProtocol] = []
-    private static let maxRecoveries = 3
+    private var distributedObservers: [NSObjectProtocol] = []
 
     /// `source` nil: the simulated fleet in Demo Mode, otherwise IOKit.
     init(source: LinkSource? = nil, tuning: ControllerTuning = .init()) {
@@ -120,11 +120,21 @@ final class DeviceManager: ObservableObject {
                 MainActorDelivery.run { self?.systemDidWake() }
             })
         }
+        distributedObservers.append(DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("com.apple.screenIsUnlocked"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActorDelivery.run { self?.systemDidWake() }
+        })
         refreshPublished()
     }
 
     /// Hands every mouse's buttons back. Called when the app quits.
     func shutdown() {
+        let distributed = DistributedNotificationCenter.default()
+        distributedObservers.forEach(distributed.removeObserver)
+        distributedObservers.removeAll()
         recoveryTasks.values.forEach { $0.cancel() }
         recoveryTasks.removeAll()
         cancelOpenRetries()
@@ -263,7 +273,13 @@ final class DeviceManager: ObservableObject {
     func systemDidWake() {
         // A mouse whose recovery ran out before the Mac slept gets new attempts.
         recoveryAttempts.removeAll()
-        guard !entries.isEmpty else { return }
+        if entries.isEmpty {
+            if !openFailures.isEmpty, !watchingDenied {
+                append(String(localized: "Mac woke up; looking for devices again"))
+                restartSource()
+            }
+            return
+        }
         append(String(localized: "Mac woke up; reapplying button configuration"))
         orderedEntries.forEach { $0.link.refresh() }
     }
@@ -343,9 +359,14 @@ final class DeviceManager: ObservableObject {
     }
 
     private func interfaceRemoved(_ id: AnyHashable) {
+        let identityKey = entries[id]?.interface.identityKey
         cancelOpenRetry(id)
         let wasBlocked = blocked.removeValue(forKey: id) != nil
         detach(id, removed: true)
+        if let identityKey, !entries.values.contains(where: { $0.interface.identityKey == identityKey }) {
+            recoveryTasks.removeValue(forKey: identityKey)?.cancel()
+            recoveryAttempts[identityKey] = nil
+        }
         if wasBlocked { refreshBlocked() }
     }
 
@@ -395,6 +416,8 @@ final class DeviceManager: ObservableObject {
         link.onEndpointRemoved = nil
         link.onDeviceDPIChange = nil
         link.onDiscoveryChange = nil
+        link.shouldRunHealthCheck = nil
+        link.onEndpointUnresponsive = nil
         link.client.onTraffic = nil
         // Releases held buttons (still delivered through onButtonEvent) and hands buttons back.
         link.shutdown()
@@ -449,6 +472,20 @@ final class DeviceManager: ObservableObject {
             self.refreshDesiredDPI()
             self.onDeviceDPIChange?(address, dpi)
         }
+        if case .direct(.bluetooth) = link.kind {
+            let interval = max(tuning.bluetoothHealthCheckInterval, 1)
+            link.shouldRunHealthCheck = {
+                Self.secondsSinceLastPointerInput() <= interval
+            }
+        }
+        link.onEndpointUnresponsive = { [weak self, weak link] _ in
+            guard let self, let link, !link.isShutDown, !link.isClosed,
+                  let id = self.linkIDs[link.link], let entry = self.entries[id],
+                  case .direct = link.kind
+            else { return }
+            let userActive = Self.secondsSinceLastPointerInput() <= max(self.tuning.bluetoothHealthCheckInterval, 30)
+            self.scheduleRecovery(of: entry, unbounded: userActive)
+        }
         link.onLog = { [weak self] address, text in self?.append(text, link: number, address: address) }
         // Only a receiver without mice reports discovery in `status`.
         link.onDiscoveryChange = { [weak self] in self?.refreshStatus() }
@@ -468,12 +505,14 @@ final class DeviceManager: ObservableObject {
         guard !link.isClosed, let id = linkIDs[link.link], let entry = entries[id] else { return }
         switch state {
         case .connected:
-            recoveryAttempts[entry.interface.identityKey] = nil
+            let key = entry.interface.identityKey
+            recoveryAttempts[key] = nil
+            recoveryTasks.removeValue(forKey: key)?.cancel()
         case .failed:
-            scheduleRecovery(of: entry)
+            scheduleRecovery(of: entry, unbounded: true)
         case .waitingForDevice:
             // A directly connected mouse that doesn't answer is often a dead pre-repair interface.
-            if case .direct = link.kind { scheduleRecovery(of: entry) }
+            if case .direct = link.kind { scheduleRecovery(of: entry, unbounded: false) }
         case .probing, .asleep, .unsupported:
             break
         }
@@ -520,21 +559,31 @@ final class DeviceManager: ObservableObject {
 
     // MARK: Recovery
 
-    /// The open interface can be the pre-repair device; matching again picks up the live one.
-    /// Endpoints keep retrying on their own; this only re-opens an interface a few times.
-    private func scheduleRecovery(of entry: Entry) {
+    /// The open interface can be the pre-repair or stale post-sleep device; matching again
+    /// picks up the live one. Endpoints keep retrying on their own; when `unbounded` is true
+    /// (reports are refused by macOS, or the user is actively moving a pointer while a direct
+    /// handle times out), backoff caps at 30 s and continues while the interface stays present.
+    private func scheduleRecovery(of entry: Entry, unbounded: Bool) {
         let key = entry.interface.identityKey
-        let attempts = recoveryAttempts[key, default: 0]
-        guard recoveryTasks[key] == nil, attempts < Self.maxRecoveries else { return }
-        recoveryAttempts[key] = attempts + 1
-        let delay = UInt64(attempts + 1) * 700_000_000
-        append(String(localized: "HID++ did not answer; looking for the device again"), link: entry.link.link)
+        let nextAttempt = recoveryAttempts[key, default: 0] + 1
+        guard recoveryTasks[key] == nil,
+              let delay = HIDInterfaceRecoveryPolicy.delay(afterFailures: nextAttempt, unbounded: unbounded)
+        else { return }
+        recoveryAttempts[key] = nextAttempt
+        if nextAttempt == 1 || nextAttempt % 10 == 0 {
+            append(String(localized: "HID++ did not answer; looking for the device again"), link: entry.link.link)
+        }
         recoveryTasks[key] = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: delay)
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             guard let self, !Task.isCancelled else { return }
             self.recoveryTasks[key] = nil
             self.recover(key)
         }
+    }
+
+    private static func secondsSinceLastPointerInput() -> TimeInterval {
+        let types: [CGEventType] = [.mouseMoved, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel]
+        return types.map { CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) }.min() ?? .infinity
     }
 
     private func recover(_ key: String) {

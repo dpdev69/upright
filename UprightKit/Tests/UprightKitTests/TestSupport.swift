@@ -16,6 +16,8 @@ extension ControllerTuning {
         tuning.retryBaseDelay = 0.05
         tuning.retryMaxDelay = 0.2
         tuning.retryMaxDelayWithNotifications = 0.2
+        tuning.bluetoothHealthCheckInterval = 0
+        tuning.diversionCheckMinInterval = 0
         tuning.announcementWait = 0.05
         return tuning
     }

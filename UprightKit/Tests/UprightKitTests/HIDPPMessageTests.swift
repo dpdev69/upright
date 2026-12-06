@@ -112,6 +112,38 @@ final class HIDPPMessageTests: XCTestCase {
         XCTAssertNil(HIDInterfaceOpenRetryPolicy.delay(afterFailures: HIDInterfaceOpenRetryPolicy.maxRetries + 1))
     }
 
+    func testInputIdleTrackerFiresOnlyAfterIdleGap() {
+        var tracker = HIDInputIdleTracker(threshold: 10, startedAt: 100)
+        // Active reports shortly after start do not trigger idle resume.
+        XCTAssertFalse(tracker.noteReport(at: 105))
+        XCTAssertFalse(tracker.noteReport(at: 114.9))
+        // After >= 10 s of silence, the next report fires once and resets the window.
+        XCTAssertTrue(tracker.noteReport(at: 125))
+        XCTAssertFalse(tracker.noteReport(at: 125.01))
+        // Non-monotonic timestamps never trigger falsely.
+        XCTAssertFalse(tracker.noteReport(at: 100))
+        // Reset clears the baseline until the next report or start.
+        tracker.reset()
+        XCTAssertFalse(tracker.noteReport(at: 200))
+        XCTAssertTrue(tracker.noteReport(at: 210))
+    }
+
+    func testInterfaceRecoveryPolicyBackoffAndBounds() {
+        XCTAssertNil(HIDInterfaceRecoveryPolicy.delay(afterFailures: 0, unbounded: false))
+        XCTAssertNil(HIDInterfaceRecoveryPolicy.delay(afterFailures: 0, unbounded: true))
+        XCTAssertEqual(HIDInterfaceRecoveryPolicy.delay(afterFailures: 1, unbounded: false) ?? -1, 0.7, accuracy: 0.0001)
+        XCTAssertEqual(HIDInterfaceRecoveryPolicy.delay(afterFailures: 2, unbounded: false) ?? -1, 1.4, accuracy: 0.0001)
+        XCTAssertEqual(HIDInterfaceRecoveryPolicy.delay(afterFailures: 3, unbounded: false) ?? -1, 2.8, accuracy: 0.0001)
+        XCTAssertNil(HIDInterfaceRecoveryPolicy.delay(afterFailures: 4, unbounded: false))
+
+        // Unbounded recovery backs off exponentially up to maxDelay and never stops.
+        XCTAssertEqual(HIDInterfaceRecoveryPolicy.delay(afterFailures: 4, unbounded: true) ?? -1, 5.6, accuracy: 0.0001)
+        XCTAssertEqual(HIDInterfaceRecoveryPolicy.delay(afterFailures: 5, unbounded: true) ?? -1, 11.2, accuracy: 0.0001)
+        XCTAssertEqual(HIDInterfaceRecoveryPolicy.delay(afterFailures: 6, unbounded: true) ?? -1, 22.4, accuracy: 0.0001)
+        XCTAssertEqual(HIDInterfaceRecoveryPolicy.delay(afterFailures: 7, unbounded: true), HIDInterfaceRecoveryPolicy.maxDelay)
+        XCTAssertEqual(HIDInterfaceRecoveryPolicy.delay(afterFailures: 25, unbounded: true), HIDInterfaceRecoveryPolicy.maxDelay)
+    }
+
     func testBatteryStatusParsing() {
         // 0x1000: [level, next level, status]
         XCTAssertEqual(BatteryStatus(batteryStatusParameters: [80, 50, 0]), BatteryStatus(percentage: 80, isCharging: false))

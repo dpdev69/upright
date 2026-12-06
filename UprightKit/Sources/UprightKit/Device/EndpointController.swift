@@ -16,6 +16,10 @@ protocol EndpointHub: AnyObject {
     func endpointNeedsReceiverNotifications(_ endpoint: EndpointController) async
     /// True once the receiver has accepted the notification flags (0x41 link changes arrive).
     var receiverNotificationsEnabled: Bool { get }
+    /// Whether a periodic Bluetooth health check should run right now (false while user is idle).
+    var allowsHealthCheck: Bool { get }
+    /// A direct-link endpoint timed out repeatedly while trying to reach the mouse.
+    func endpointDidStopAnswering(_ endpoint: EndpointController)
     func endpoint(_ endpoint: EndpointController, log text: String)
     /// True for an observer (`upright-probe` without `--divert`): button reporting is only
     /// written once this process has asked for a diversion, never just to make it native.
@@ -101,14 +105,14 @@ public final class EndpointController {
     private var linkWasLost = false
 
     private enum OperationKey: Hashable {
-        case probe, reconfigure, recover, diversion, battery, dpi, deviceInfo, connect
+        case probe, reconfigure, recover, diversion, verifyDiversion, battery, dpi, deviceInfo, connect
         /// Every cycle request runs; they aren't coalesced like the other keys.
         case cycleDPI(Int)
 
         var touchesLink: Bool {
             switch self {
             case .probe, .reconfigure, .recover, .connect: return true
-            case .diversion, .battery, .dpi, .deviceInfo, .cycleDPI: return false
+            case .diversion, .verifyDiversion, .battery, .dpi, .deviceInfo, .cycleDPI: return false
             }
         }
     }
@@ -126,7 +130,11 @@ public final class EndpointController {
     private var retryTimer: Task<Void, Never>?
     private var retryAttempt = 0
     private var batteryTimer: Task<Void, Never>?
+    private var healthCheckTimer: Task<Void, Never>?
+    private var lastDiversionCheckAt: Date?
+    private var consecutiveTimeouts = 0
     private var cycleRequests = 0
+    private static let unresponsiveTimeoutThreshold = 3
 
     init(
         client: HIDPPClient,
@@ -242,6 +250,7 @@ public final class EndpointController {
     func reconnect() {
         guard canWork, !isUnsupported else { return }
         retryAttempt = 0
+        consecutiveTimeouts = 0
         cancelRetry()
         reconfigureTimer?.cancel()
         reconfigureTimer = nil
@@ -350,13 +359,18 @@ public final class EndpointController {
 
     // MARK: Device information
 
-    /// Re-reads battery, pointer speed and the active Easy-Switch channel.
+    /// Re-reads battery, pointer speed and the active Easy-Switch channel, and verifies that
+    /// button diversion is still intact on the mouse.
     public func refreshDeviceInfo() {
         enqueue(.deviceInfo) { controller in
             await controller.withConnectedSession("refresh device information") { session in
-                await session.refreshBattery()
+                try await session.refreshBattery()
+                guard controller.session === session else { return }
                 try await controller.refreshDPI(of: session, adopting: true)
+                guard controller.session === session else { return }
                 try await session.refreshHosts()
+                guard controller.session === session else { return }
+                try await controller.verifyDiversionIfNeeded(of: session)
             }
         }
     }
@@ -432,10 +446,11 @@ public final class EndpointController {
         isShutDown = true
         queue.removeAll()
         runner?.cancel()
-        for timer in [reconfigureTimer, retryTimer, batteryTimer] { timer?.cancel() }
+        for timer in [reconfigureTimer, retryTimer, batteryTimer, healthCheckTimer] { timer?.cancel() }
         reconfigureTimer = nil
         retryTimer = nil
         batteryTimer = nil
+        healthCheckTimer = nil
     }
 
     /// Debounces wake-up signals (0x41 link-up, 0x1D4B, Mac wake, a report from a sleeping
@@ -490,13 +505,76 @@ public final class EndpointController {
                 guard !Task.isCancelled, let self else { return }
                 guard case .connected = self.state else { continue }
                 self.enqueue(.battery) { controller in
-                    guard let session = controller.session, case .connected = controller.state else { return }
-                    await session.refreshBattery()
-                    guard controller.session === session else { return }
-                    controller.publishSnapshot()
+                    await controller.withConnectedSession("refresh battery") { session in
+                        try await session.refreshBattery()
+                        guard controller.session === session else { return }
+                        try await controller.verifyDiversionIfNeeded(of: session)
+                    }
                 }
             }
         }
+    }
+
+    private func startHealthCheck() {
+        guard healthCheckTimer == nil, kind == .direct(.bluetooth), tuning.bluetoothHealthCheckInterval > 0, !isShutDown else { return }
+        let interval = tuning.bluetoothHealthCheckInterval
+        healthCheckTimer = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: Self.nanoseconds(interval))
+                guard !Task.isCancelled, let self else { return }
+                guard case .connected = self.state else { continue }
+                guard self.hub?.allowsHealthCheck ?? true else { continue }
+                self.scheduleDiversionCheck(minInterval: interval)
+            }
+        }
+    }
+
+    /// Standard HID mouse input (movement, scroll, click) resumed on a direct link after an idle gap.
+    /// Wakes an asleep/waiting endpoint right away, or verifies that diversion is still intact.
+    func noteInputResumed() {
+        guard !isShutDown, !isUnsupported, !isReceiver else { return }
+        switch state {
+        case .waitingForDevice, .asleep, .failed:
+            guard !isWorkingOnLink else { return }
+            if session == nil {
+                scheduleConnect()
+            } else {
+                scheduleReconfigure("The mouse is active again")
+            }
+        case .connected:
+            scheduleDiversionCheck(minInterval: tuning.diversionCheckMinInterval)
+        case .probing, .unsupported:
+            break
+        }
+    }
+
+    private func scheduleDiversionCheck(minInterval: TimeInterval) {
+        guard !isShutDown, !isUnsupported, case .connected = state, let session, !isWorkingOnLink else { return }
+        guard !session.divertedControls.isEmpty, !session.hasPressedControls else { return }
+        if minInterval > 0, let lastActivity = [configuredAt, lastDiversionCheckAt].compactMap({ $0 }).max(),
+           Date().timeIntervalSince(lastActivity) < minInterval {
+            return
+        }
+        enqueue(.verifyDiversion) { controller in
+            await controller.withConnectedSession("verify button configuration") { session in
+                try await controller.verifyDiversionIfNeeded(of: session)
+            }
+        }
+    }
+
+    private func verifyDiversionIfNeeded(of session: DeviceSession) async throws {
+        guard !session.divertedControls.isEmpty, !session.hasPressedControls else { return }
+        let intact = try await session.isDiversionIntact()
+        guard self.session === session, canWork else { return }
+        lastDiversionCheckAt = Date()
+        guard !intact else { return }
+        log("The mouse dropped its button configuration; reapplying")
+        session.invalidateAppliedState()
+        try await applyDesiredDiversion(to: session, force: true)
+        guard self.session === session, canWork else { return }
+        try await reconcileDPI(of: session, lastKnown: session.snapshot?.dpi?.current, reading: true)
+        guard self.session === session, canWork else { return }
+        markConfigured()
     }
 
     // MARK: Operations
@@ -631,7 +709,7 @@ public final class EndpointController {
             guard self.session === session, canWork else { return }
             try await session.refreshHosts()
             guard self.session === session, canWork else { return }
-            await session.refreshBattery()
+            try await session.refreshBattery()
             guard self.session === session, canWork else { return }
             log("Reapplied configuration")
             markConfigured()
@@ -808,6 +886,8 @@ public final class EndpointController {
         }
         session = new
         configuredAt = nil
+        lastDiversionCheckAt = nil
+        consecutiveTimeouts = 0
     }
 
     private func dropSession() {
@@ -816,10 +896,12 @@ public final class EndpointController {
 
     private func markConfigured() {
         retryAttempt = 0
+        consecutiveTimeouts = 0
         cancelRetry()
         configuredAt = Date()
         if let snapshot = session?.snapshot { transition(.connected(snapshot)) }
         startBatteryRefresh()
+        startHealthCheck()
     }
 
     /// The mouse stopped answering. Keep the session (its buttons stay diverted on the device
@@ -833,14 +915,22 @@ public final class EndpointController {
         linkWasLost = true
         session.releaseAll()
         session.invalidateAppliedState()
-        if isRefusedByTransport(error) {
+        let refused = isRefusedByTransport(error)
+        if refused {
             // Retrying on this interface won't help: macOS refuses reports on a handle that went
             // stale (a Bluetooth mouse after the Mac slept). `.failed` lets the owner reopen it.
+            consecutiveTimeouts = 0
             transition(.failed(Self.reportsRefusedMessage))
         } else if let snapshot = session.snapshot {
             transition(.asleep(snapshot))
         }
         scheduleRetry()
+        if !isReceiver, !refused {
+            consecutiveTimeouts += 1
+            if consecutiveTimeouts % Self.unresponsiveTimeoutThreshold == 0 {
+                hub?.endpointDidStopAnswering(self)
+            }
+        }
     }
 
     /// macOS refused to send a report to a directly connected mouse. A receiver's slot can be
