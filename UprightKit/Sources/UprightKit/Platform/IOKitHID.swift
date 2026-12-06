@@ -1,4 +1,5 @@
 #if canImport(IOKit)
+import Darwin
 import Foundation
 import IOKit
 import IOKit.hid
@@ -285,15 +286,17 @@ public final class HIDDeviceMonitor {
 /// The monitor's manager is never opened, so `open()` is the only open on the device and
 /// permission failures surface per device; balance it with `close()` while the device is still
 /// present, or `deviceRemoved()` once IOKit has removed it.
-public final class IOKitHIDTransport: HIDPPTransport {
+public final class IOKitHIDTransport: HIDActivityReportingTransport {
     public let device: IOHIDDevice
     public let info: HIDInterfaceInfo
     public var onReport: (([UInt8]) -> Void)?
     public var onClose: (() -> Void)?
+    public var onInputResumed: (() -> Void)?
 
     private static let bufferSize = 64
     private let buffer: UnsafeMutablePointer<UInt8>
     private var isOpen = false
+    private var idleTracker = HIDInputIdleTracker(threshold: 10)
 
     public init(device: IOHIDDevice) {
         self.device = device
@@ -312,6 +315,7 @@ public final class IOKitHIDTransport: HIDPPTransport {
         let result = IOHIDDeviceOpen(device, IOOptionBits(kIOHIDOptionsTypeNone))
         guard result == kIOReturnSuccess else { throw IOKitHIDError.openFailed(result) }
         isOpen = true
+        idleTracker.start(at: Self.monotonicSeconds())
 
         let context = Unmanaged.passUnretained(self).toOpaque()
         IOHIDDeviceRegisterInputReportCallback(device, buffer, Self.bufferSize, { context, _, _, _, reportID, report, length in
@@ -325,6 +329,7 @@ public final class IOKitHIDTransport: HIDPPTransport {
     public func close() {
         guard isOpen else { return }
         isOpen = false
+        idleTracker.reset()
         IOHIDDeviceRegisterInputReportCallback(device, buffer, Self.bufferSize, nil, nil)
         IOHIDDeviceClose(device, IOOptionBits(kIOHIDOptionsTypeNone))
     }
@@ -334,6 +339,7 @@ public final class IOKitHIDTransport: HIDPPTransport {
     public func deviceRemoved() {
         if isOpen {
             isOpen = false
+            idleTracker.reset()
             IOHIDDeviceRegisterInputReportCallback(device, buffer, Self.bufferSize, nil, nil)
         }
         onClose?()
@@ -354,13 +360,22 @@ public final class IOKitHIDTransport: HIDPPTransport {
         // before copying, so moving the mouse does not allocate on the main thread.
         let leadingIsHIDPP = HIDPPReportID(rawValue: report[0]) != nil
         let headerIsHIDPP = UInt8(exactly: reportID).flatMap(HIDPPReportID.init(rawValue:)) != nil
-        guard leadingIsHIDPP || headerIsHIDPP else { return }
+        guard leadingIsHIDPP || headerIsHIDPP else {
+            if idleTracker.noteReport(at: Self.monotonicSeconds()) {
+                onInputResumed?()
+            }
+            return
+        }
 
         var bytes = Array(UnsafeBufferPointer(start: report, count: length))
         if !leadingIsHIDPP, let id = UInt8(exactly: reportID) {
             bytes.insert(id, at: 0)
         }
         onReport?(bytes)
+    }
+
+    private static func monotonicSeconds() -> TimeInterval {
+        Double(clock_gettime_nsec_np(CLOCK_MONOTONIC)) / 1_000_000_000
     }
 }
 #endif

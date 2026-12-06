@@ -103,20 +103,35 @@ public final class HIDPPDevice {
     /// Battery via Unified Battery (0x1004), Battery Status (0x1000) or Battery Voltage (0x1001),
     /// the first that exists. `previous` fills in the level when a charging 0x1000 device reports level 0.
     public func battery(previous: BatteryStatus? = nil) async -> BatteryStatus? {
-        if (try? await featureIndex(for: .unifiedBattery)) != nil {
+        try? await readBattery(previous: previous)
+    }
+
+    /// Like `battery(previous:)`, but rethrows errors meaning the device stopped answering
+    /// or the transport closed, so callers can tell a dead link from an unsupported feature.
+    public func readBattery(previous: BatteryStatus? = nil) async throws -> BatteryStatus? {
+        func optional<T>(_ body: () async throws -> T?) async throws -> T? {
+            do {
+                return try await body()
+            } catch let error as HIDPPError where error.meansDeviceUnreachable || error == .transportClosed {
+                throw error
+            } catch {
+                return nil
+            }
+        }
+        if try await optional({ try await featureIndex(for: .unifiedBattery) }) != nil {
             // getCapabilities: [supported level flags, flags]; flags bit 1 = state of charge (%) supported.
-            let capabilities = try? await call(.unifiedBattery, function: 0)
+            let capabilities = try await optional { try await call(.unifiedBattery, function: 0) }
             let reportsPercentage = capabilities.map { $0[1] & 0x02 != 0 } ?? true
-            if let reply = try? await call(.unifiedBattery, function: 1) {
+            if let reply = try await optional({ try await call(.unifiedBattery, function: 1) }) {
                 return BatteryStatus(unifiedBatteryParameters: reply, reportsPercentage: reportsPercentage)
             }
         }
-        if (try? await featureIndex(for: .batteryStatus)) != nil,
-           let reply = try? await call(.batteryStatus, function: 0) {
+        if try await optional({ try await featureIndex(for: .batteryStatus) }) != nil,
+           let reply = try await optional({ try await call(.batteryStatus, function: 0) }) {
             return BatteryStatus(batteryStatusParameters: reply, previous: previous)
         }
-        if (try? await featureIndex(for: .batteryVoltage)) != nil,
-           let reply = try? await call(.batteryVoltage, function: 0) {
+        if try await optional({ try await featureIndex(for: .batteryVoltage) }) != nil,
+           let reply = try await optional({ try await call(.batteryVoltage, function: 0) }) {
             return BatteryStatus(batteryVoltageParameters: reply)
         }
         return nil

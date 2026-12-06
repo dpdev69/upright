@@ -265,11 +265,11 @@ public class SimulatedHIDPPTransport: HIDPPTransport, @unchecked Sendable {
         if let pending { pending.0.forEach { emit($0, after: pending.1) } }
     }
 
-    /// The device lost its configuration and says so with 0x1D4B "reconnection".
-    public func reportReconnect(slot: UInt8) {
+    /// The device lost its configuration and says so with 0x1D4B wireless status.
+    public func reportReconnect(slot: UInt8, status: UInt8 = 1, request: UInt8 = 1) {
         report(slot: slot) { unit in
             unit.forgetVolatileState()
-            return self.wirelessStatusEvent(slot: slot, profile: unit.profile)
+            return self.wirelessStatusEvent(slot: slot, profile: unit.profile, status: status, request: request)
         }
     }
 
@@ -370,15 +370,20 @@ public class SimulatedHIDPPTransport: HIDPPTransport, @unchecked Sendable {
         _latency + (units[slot]?.latency ?? 0)
     }
 
-    /// 0x1D4B wirelessDeviceStatusBroadcastEvent: [status 1 = reconnection, request 1 =
-    /// software reconfiguration needed, reason]. Requires `lock`.
-    func wirelessStatusEvent(slot: UInt8) -> HIDPPMessage? {
-        units[slot].flatMap { wirelessStatusEvent(slot: slot, profile: $0.profile) }
+    /// Runs `body` asynchronously on the transport's delivery queue.
+    func deliverOnQueue(_ body: @escaping @Sendable () -> Void) {
+        queue.async(execute: body)
     }
 
-    private func wirelessStatusEvent(slot: UInt8, profile: SimulatedDeviceProfile) -> HIDPPMessage? {
+    /// 0x1D4B wirelessDeviceStatusBroadcastEvent: [status 1 = reconnection, request 1 =
+    /// software reconfiguration needed, reason]. Requires `lock`.
+    func wirelessStatusEvent(slot: UInt8, status: UInt8 = 1, request: UInt8 = 1) -> HIDPPMessage? {
+        units[slot].flatMap { wirelessStatusEvent(slot: slot, profile: $0.profile, status: status, request: request) }
+    }
+
+    private func wirelessStatusEvent(slot: UInt8, profile: SimulatedDeviceProfile, status: UInt8 = 1, request: UInt8 = 1) -> HIDPPMessage? {
         guard let index = profile.featureIndex(of: 0x1D4B) else { return nil }
-        return HIDPPMessage(reportID: .long, deviceIndex: slot, subID: index, address: 0x00, parameters: [1, 1, 0])
+        return HIDPPMessage(reportID: .long, deviceIndex: slot, subID: index, address: 0x00, parameters: [status, request, 0])
     }
 
     // MARK: Requests (called with `lock` held)
@@ -880,11 +885,12 @@ public final class SimulatedReceiver: SimulatedHIDPPTransport, @unchecked Sendab
 /// One simulated device connected directly (USB cable or Bluetooth), at device index 0xFF.
 /// The per-device API of `SimulatedHIDPPTransport` works with `slot: 0xFF`; the members
 /// below are shorthands for it.
-public final class SimulatedDirect: SimulatedHIDPPTransport, @unchecked Sendable {
+public final class SimulatedDirect: SimulatedHIDPPTransport, HIDActivityReportingTransport, @unchecked Sendable {
     public static let index: UInt8 = 0xFF
 
     public let profile: SimulatedDeviceProfile
     public let connection: ConnectionKind
+    public var onInputResumed: (() -> Void)?
 
     public init(profile: SimulatedDeviceProfile, connection: ConnectionKind = .usb) {
         self.profile = profile
@@ -914,7 +920,13 @@ public final class SimulatedDirect: SimulatedHIDPPTransport, @unchecked Sendable
     public func wakeUp(clearingDiversion: Bool = true, reportReconnect: Bool = false) {
         wakeUp(slot: Self.index, clearingDiversion: clearingDiversion, announce: false, reportReconnect: reportReconnect)
     }
-    public func reportReconnect() { reportReconnect(slot: Self.index) }
+    public func reportReconnect(status: UInt8 = 1, request: UInt8 = 1) {
+        reportReconnect(slot: Self.index, status: status, request: request)
+    }
+    /// Simulates standard HID mouse input arriving after an idle gap on this direct interface.
+    public func simulateInputResumed() {
+        deliverOnQueue { [self] in onInputResumed?() }
+    }
     public func forgetDiversion() { forgetDiversion(slot: Self.index) }
     public func setDPINatively(_ dpi: Int) { setDPINatively(dpi, slot: Self.index) }
     public func reportBattery(percentage: Int, charging: Bool = false) {
