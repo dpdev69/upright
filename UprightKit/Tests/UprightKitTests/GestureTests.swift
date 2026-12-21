@@ -65,8 +65,8 @@ final class GestureTests: XCTestCase {
         XCTAssertEqual(engine.gestureControls, [cid])
         release(engine)
 
-        let combo = KeyCombo(keyCode: KeyCode.c, modifiers: .command)
-        XCTAssertEqual(performer.log.map(\.0), [.keyCombo(combo), .keyCombo(combo)])
+        let copy = SystemAction.copy.effect
+        XCTAssertEqual(performer.log.map(\.0), [copy, copy])
         XCTAssertEqual(performer.log.map(\.1), [.down, .up])
         XCTAssertEqual(engine.gestureControls, [])
     }
@@ -129,7 +129,7 @@ final class GestureTests: XCTestCase {
         release(engine)
 
         XCTAssertEqual(performer.log.count, 2)
-        XCTAssertEqual(performer.log.first?.0, .keyCombo(KeyCombo(keyCode: KeyCode.c, modifiers: .command)))
+        XCTAssertEqual(performer.log.first?.0, SystemAction.copy.effect)
     }
 
     func testRawThresholdIsAPhysicalDistance() async {
@@ -147,7 +147,7 @@ final class GestureTests: XCTestCase {
         press(engine)
         engine.handlePointerDelta(dx: 0, dy: -120, source: .rawSensor)
         release(engine)
-        XCTAssertEqual(performer.log.first?.0, .keyCombo(KeyCombo(keyCode: KeyCode.c, modifiers: .command)))
+        XCTAssertEqual(performer.log.first?.0, SystemAction.copy.effect)
 
         performer.log.removeAll()
         press(engine)

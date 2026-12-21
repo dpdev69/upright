@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 import CoreGraphics
 import os
 
@@ -13,6 +14,10 @@ final class SystemActionPerformer: ActionPerforming {
     /// How many held shortcuts currently need each modifier, so overlapping shortcuts that
     /// share a modifier release it only after the last one lets go.
     private var modifierHolds: [Int: Int] = [:]
+    /// Resolved combos currently held for layout-dependent shortcuts, so a layout change
+    /// mid-hold still releases the exact key and modifiers that went down.
+    private var activeShortcuts: [CharacterShortcut: [KeyCombo]] = [:]
+    private let layoutResolver = KeyboardLayoutResolver()
     /// Like `modifierHolds`, for synthetic mouse buttons and repeating media keys: two mice
     /// holding the same button (or key) post one press, and the last release ends it.
     private var mouseButtonHolds = HoldCounts<SyntheticMouseButton>()
@@ -33,6 +38,17 @@ final class SystemActionPerformer: ActionPerforming {
         switch effect {
         case .keyCombo(let combo):
             down ? pressKey(combo) : releaseKey(combo)
+        case .characterShortcut(let shortcut):
+            if down {
+                let combo = layoutResolver.resolve(shortcut)
+                activeShortcuts[shortcut, default: []].append(combo)
+                pressKey(combo)
+            } else {
+                guard var stack = activeShortcuts[shortcut], !stack.isEmpty else { return }
+                let combo = stack.removeLast()
+                activeShortcuts[shortcut] = stack.isEmpty ? nil : stack
+                releaseKey(combo)
+            }
         case .mouseButton(let button):
             postMouseButton(button, down: down)
         case .media(let key):
@@ -230,6 +246,189 @@ final class SystemActionPerformer: ActionPerforming {
             if let error {
                 logger.error("Could not open \(app.bundleID, privacy: .public): \(error.localizedDescription, privacy: .public)")
             }
+        }
+    }
+}
+
+/// Resolves built-in `CharacterShortcut` actions against the active macOS keyboard layout,
+/// caching results per input source ID and clearing on layout switches.
+@MainActor
+private final class KeyboardLayoutResolver {
+    private var cachedLayoutID: String?
+    private var cache: [CharacterShortcut: KeyCombo] = [:]
+    private let observerToken = DistributedObserverToken()
+    private let probeSource = CGEventSource(stateID: .privateState)
+
+    init() {
+        let name = Notification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String)
+        observerToken.set(DistributedNotificationCenter.default().addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+            MainActorDelivery.run { self?.invalidate() }
+        })
+    }
+
+    func resolve(_ shortcut: CharacterShortcut) -> KeyCombo {
+        let layoutID = Self.currentLayoutID()
+        if layoutID != cachedLayoutID {
+            cachedLayoutID = layoutID
+            cache.removeAll(keepingCapacity: true)
+        }
+        if let cached = cache[shortcut] {
+            return cached
+        }
+
+        let currentLayoutData = Self.currentLayoutData()
+        let asciiFallbackData = Self.asciiFallbackLayoutData()
+        let keyboardType = UInt32(LMGetKbdType())
+
+        let resolved = CharacterShortcutResolver.resolve(
+            shortcut,
+            translate: { keyCode, modifiers in
+                guard let currentLayoutData else { return nil }
+                return Self.translate(layoutData: currentLayoutData, keyCode: keyCode, modifiers: modifiers, keyboardType: keyboardType)
+            },
+            localizeMenuEquivalent: { candidate in
+                self.localizeViaMenu(candidate)
+            },
+            translateASCIIFallback: { keyCode, modifiers in
+                guard let asciiFallbackData else { return nil }
+                return Self.translate(layoutData: asciiFallbackData, keyCode: keyCode, modifiers: modifiers, keyboardType: keyboardType)
+            }
+        )
+        cache[shortcut] = resolved
+        return resolved
+    }
+
+    private func invalidate() {
+        cachedLayoutID = nil
+        cache.removeAll(keepingCapacity: true)
+    }
+
+    // MARK: AppKit automatic menu localization
+
+    private final class ProbeTarget: NSObject {
+        var matched = false
+        @objc func fire(_ sender: Any?) { matched = true }
+    }
+
+    /// Probes an unattached NSMenu with `allowsAutomaticKeyEquivalentLocalization = true` so
+    /// shortcuts like ⌘[ and ⌘] resolve to the exact key macOS remaps them to on the active
+    /// layout (for example ⌘Ö / ⌘Ä on German or ⌘Ğ / ⌘Ü on Turkish Q). Never posts any event.
+    private func localizeViaMenu(_ shortcut: CharacterShortcut) -> KeyCombo? {
+        let target = ProbeTarget()
+        let menu = NSMenu(title: "")
+        menu.autoenablesItems = false
+        let item = NSMenuItem(title: "", action: #selector(ProbeTarget.fire(_:)), keyEquivalent: shortcut.character)
+        item.keyEquivalentModifierMask = Self.nsFlags(for: shortcut.modifiers)
+        item.allowsAutomaticKeyEquivalentLocalization = true
+        item.target = target
+        item.isEnabled = true
+        menu.addItem(item)
+
+        let keys = KeyCode.orderedCharacterKeys(startingWith: shortcut.fallbackKeyCode)
+        let extraPasses: [KeyModifiers] = [[], .option, .shift, [.shift, .option]]
+        for extra in extraPasses {
+            if !extra.isEmpty && shortcut.modifiers.isSuperset(of: extra) { continue }
+            let combinedModifiers = shortcut.modifiers.union(extra)
+            let flags = Self.cgFlags(for: combinedModifiers)
+            for keyCode in keys {
+                guard let cgEvent = CGEvent(keyboardEventSource: probeSource, virtualKey: CGKeyCode(keyCode), keyDown: true) else { continue }
+                cgEvent.flags = flags
+                guard let nsEvent = NSEvent(cgEvent: cgEvent) else { continue }
+                target.matched = false
+                if menu.performKeyEquivalent(with: nsEvent), target.matched {
+                    return KeyCombo(keyCode: keyCode, modifiers: combinedModifiers)
+                }
+            }
+        }
+        return nil
+    }
+
+    // MARK: Carbon TIS / UCKeyTranslate
+
+    private static func currentLayoutID() -> String? {
+        guard let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
+              let raw = TISGetInputSourceProperty(source, kTISPropertyInputSourceID) else { return nil }
+        return Unmanaged<CFString>.fromOpaque(raw).takeUnretainedValue() as String
+    }
+
+    private static func currentLayoutData() -> Data? {
+        guard let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue() else { return nil }
+        return layoutData(for: source)
+    }
+
+    private static func asciiFallbackLayoutData() -> Data? {
+        guard let source = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue() else { return nil }
+        return layoutData(for: source)
+    }
+
+    private static func layoutData(for source: TISInputSource) -> Data? {
+        guard let raw = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { return nil }
+        return Unmanaged<CFData>.fromOpaque(raw).takeUnretainedValue() as Data
+    }
+
+    private static func translate(layoutData: Data, keyCode: UInt16, modifiers: KeyModifiers, keyboardType: UInt32) -> String? {
+        var carbonModifiers = 0
+        if modifiers.contains(.command) { carbonModifiers |= cmdKey }
+        if modifiers.contains(.option) { carbonModifiers |= optionKey }
+        if modifiers.contains(.shift) { carbonModifiers |= shiftKey }
+        if modifiers.contains(.control) { carbonModifiers |= controlKey }
+        let modifierKeyState = UInt32((carbonModifiers >> 8) & 0xFF)
+
+        return layoutData.withUnsafeBytes { rawBuffer -> String? in
+            guard let layout = rawBuffer.baseAddress?.assumingMemoryBound(to: UCKeyboardLayout.self) else { return nil }
+            var deadKeyState: UInt32 = 0
+            var chars = [UniChar](repeating: 0, count: 4)
+            var length = 0
+            let status = UCKeyTranslate(
+                layout,
+                keyCode,
+                UInt16(kUCKeyActionDisplay),
+                modifierKeyState,
+                keyboardType,
+                OptionBits(kUCKeyTranslateNoDeadKeysMask),
+                &deadKeyState,
+                chars.count,
+                &length,
+                &chars
+            )
+            guard status == noErr, length > 0 else { return nil }
+            return String(utf16CodeUnits: chars, count: length)
+        }
+    }
+
+    private static func cgFlags(for modifiers: KeyModifiers) -> CGEventFlags {
+        var flags = CGEventFlags()
+        if modifiers.contains(.command) { flags.insert(.maskCommand) }
+        if modifiers.contains(.option) { flags.insert(.maskAlternate) }
+        if modifiers.contains(.control) { flags.insert(.maskControl) }
+        if modifiers.contains(.shift) { flags.insert(.maskShift) }
+        return flags
+    }
+
+    private static func nsFlags(for modifiers: KeyModifiers) -> NSEvent.ModifierFlags {
+        var flags: NSEvent.ModifierFlags = []
+        if modifiers.contains(.command) { flags.insert(.command) }
+        if modifiers.contains(.option) { flags.insert(.option) }
+        if modifiers.contains(.control) { flags.insert(.control) }
+        if modifiers.contains(.shift) { flags.insert(.shift) }
+        return flags
+    }
+}
+
+/// Holds a distributed-notification observer so `@MainActor` owners don't touch isolated state in `deinit`.
+private final class DistributedObserverToken: @unchecked Sendable {
+    private var token: NSObjectProtocol?
+
+    func set(_ token: NSObjectProtocol) {
+        if let existing = self.token {
+            DistributedNotificationCenter.default().removeObserver(existing)
+        }
+        self.token = token
+    }
+
+    deinit {
+        if let token {
+            DistributedNotificationCenter.default().removeObserver(token)
         }
     }
 }

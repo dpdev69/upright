@@ -109,8 +109,8 @@ final class MappingTests: XCTestCase {
         engine.handle(ButtonEvent(cid: KnownControl.back, phase: .press))
         engine.handle(ButtonEvent(cid: KnownControl.back, phase: .release))
 
-        let combo = KeyCombo(keyCode: KeyCode.leftBracket, modifiers: .command)
-        XCTAssertEqual(performer.log.map(\.0), [.keyCombo(combo), .keyCombo(combo)])
+        let back = SystemAction.navigateBack.effect
+        XCTAssertEqual(performer.log.map(\.0), [back, back])
         XCTAssertEqual(performer.log.map(\.1), [.down, .up])
     }
 
@@ -144,8 +144,8 @@ final class MappingTests: XCTestCase {
         engine.mappings[KnownControl.back] = .system(.copy)
         engine.handle(ButtonEvent(cid: KnownControl.back, phase: .release))
 
-        let combo = KeyCombo(keyCode: KeyCode.leftBracket, modifiers: .command)
-        XCTAssertEqual(performer.log.map(\.0), [.keyCombo(combo), .keyCombo(combo)])
+        let back = SystemAction.navigateBack.effect
+        XCTAssertEqual(performer.log.map(\.0), [back, back])
     }
 
     func testDisablingEngineReleasesHeldKeysAndIgnoresPresses() async {

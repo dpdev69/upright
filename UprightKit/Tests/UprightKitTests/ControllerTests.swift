@@ -91,8 +91,8 @@ final class ControllerTests: XCTestCase {
         await eventually("three effects") { performer.log.count == 3 }
         XCTAssertEqual(performer.log.map(\.0), [
             .missionControl(.missionControl),
-            .keyCombo(KeyCombo(keyCode: KeyCode.leftBracket, modifiers: .command)),
-            .keyCombo(KeyCombo(keyCode: KeyCode.leftBracket, modifiers: .command)),
+            SystemAction.navigateBack.effect,
+            SystemAction.navigateBack.effect,
         ])
         XCTAssertEqual(performer.log.map(\.1), [.down, .down, .up])
     }

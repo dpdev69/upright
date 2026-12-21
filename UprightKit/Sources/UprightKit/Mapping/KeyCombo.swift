@@ -184,4 +184,118 @@ public enum KeyCode {
     public static func isLayoutIndependent(_ keyCode: UInt16) -> Bool {
         functionKeys[keyCode] != nil || [returnKey, tab, space, delete, escape, help].contains(keyCode) || navigationKeys.contains(keyCode)
     }
+
+    /// Main-keyboard virtual key codes that can produce printable characters (ANSI/ISO main block
+    /// first, then ISO Section and JIS punctuation keys). Excludes Return, Tab, Space, modifiers,
+    /// navigation, function and keypad keys.
+    public static let characterKeys: [UInt16] = {
+        let excluded: Set<UInt16> = [0x0A, returnKey, tab, space]
+        let mainBlock = (UInt16(0x00)...UInt16(0x32)).filter { !excluded.contains($0) }
+        return mainBlock + [0x0A, 0x5D, 0x5E]
+    }()
+
+    /// `characterKeys` with `preferred` checked first, avoiding duplicates.
+    public static func orderedCharacterKeys(startingWith preferred: UInt16) -> [UInt16] {
+        var ordered = [preferred]
+        ordered.reserveCapacity(characterKeys.count + 1)
+        for keyCode in characterKeys where keyCode != preferred {
+            ordered.append(keyCode)
+        }
+        return ordered
+    }
+}
+
+/// A built-in character-based shortcut (such as ⌘[ for Back or ⌘Z for Undo) whose physical key
+/// depends on the active keyboard layout. Resolved at execution time against the current layout,
+/// falling back to the US-ANSI physical key (`fallbackKeyCode`) if resolution fails.
+public struct CharacterShortcut: Hashable, Sendable {
+    /// Lowercase US-English menu key equivalent character (e.g. "[", "]", "c", "v", "z", "q").
+    public var character: String
+    public var modifiers: KeyModifiers
+    /// US-ANSI physical key used if the active layout cannot be queried or has no match.
+    public var fallbackKeyCode: UInt16
+    /// Whether macOS's automatic menu key-equivalent localization applies (e.g. ⌘[/⌘] remapping
+    /// to ⌘Ö/⌘Ä on German or ⌘Ğ/⌘Ü on Turkish Q layouts).
+    public var allowsLocalization: Bool
+
+    public init(
+        character: String,
+        modifiers: KeyModifiers,
+        fallbackKeyCode: UInt16,
+        allowsLocalization: Bool = false
+    ) {
+        self.character = character
+        self.modifiers = modifiers.intersection(.all)
+        self.fallbackKeyCode = fallbackKeyCode
+        self.allowsLocalization = allowsLocalization
+    }
+
+    public var fallbackCombo: KeyCombo {
+        KeyCombo(keyCode: fallbackKeyCode, modifiers: modifiers)
+    }
+}
+
+/// Pure resolution logic for `CharacterShortcut`, separated from Carbon/AppKit so it can be
+/// tested on any platform and against synthetic or real keyboard layout tables.
+public enum CharacterShortcutResolver {
+    /// Resolves `shortcut` to the physical `KeyCombo` to post on the active keyboard layout.
+    ///
+    /// Order:
+    /// 1. When `shortcut.allowsLocalization` is true and a platform menu localizer is provided
+    ///    (macOS AppKit's `NSMenuItem.allowsAutomaticKeyEquivalentLocalization`), ask it first so
+    ///    posted events match what Safari, Finder and other apps expect on international layouts.
+    /// 2. Look up `shortcut.character` on the active layout's base Command layer (no extra Shift or
+    ///    Option). This resolves letter shortcuts across QWERTZ, AZERTY, Dvorak, Colemak,
+    ///    Turkish F and non-Latin layouts, plus brackets on layouts where they sit directly on
+    ///    the Command layer.
+    /// 3. If unmatched, try the active layout with extra Option / Shift modifiers.
+    /// 4. If still unmatched, try the ASCII-capable fallback layout's base Command layer.
+    /// 5. Finally, fall back to `shortcut.fallbackCombo`.
+    public static func resolve(
+        _ shortcut: CharacterShortcut,
+        translate: (_ keyCode: UInt16, _ modifiers: KeyModifiers) -> String?,
+        localizeMenuEquivalent: ((CharacterShortcut) -> KeyCombo?)? = nil,
+        translateASCIIFallback: ((_ keyCode: UInt16, _ modifiers: KeyModifiers) -> String?)? = nil
+    ) -> KeyCombo {
+        if shortcut.allowsLocalization, let localized = localizeMenuEquivalent?(shortcut) {
+            return localized
+        }
+
+        let target = shortcut.character.lowercased()
+        let keys = KeyCode.orderedCharacterKeys(startingWith: shortcut.fallbackKeyCode)
+        let baseLayer: KeyModifiers = shortcut.modifiers.contains(.command) ? .command : []
+
+        if let keyCode = firstMatch(target: target, keys: keys, queryModifiers: baseLayer, translate: translate) {
+            return KeyCombo(keyCode: keyCode, modifiers: shortcut.modifiers)
+        }
+
+        let extraModifierPasses: [KeyModifiers] = [.option, .shift, [.shift, .option]]
+        for extra in extraModifierPasses {
+            guard !shortcut.modifiers.isSuperset(of: extra) else { continue }
+            if let keyCode = firstMatch(target: target, keys: keys, queryModifiers: baseLayer.union(extra), translate: translate) {
+                return KeyCombo(keyCode: keyCode, modifiers: shortcut.modifiers.union(extra))
+            }
+        }
+
+        if let translateASCIIFallback,
+           let keyCode = firstMatch(target: target, keys: keys, queryModifiers: baseLayer, translate: translateASCIIFallback) {
+            return KeyCombo(keyCode: keyCode, modifiers: shortcut.modifiers)
+        }
+
+        return shortcut.fallbackCombo
+    }
+
+    private static func firstMatch(
+        target: String,
+        keys: [UInt16],
+        queryModifiers: KeyModifiers,
+        translate: (_ keyCode: UInt16, _ modifiers: KeyModifiers) -> String?
+    ) -> UInt16? {
+        for keyCode in keys {
+            if let produced = translate(keyCode, queryModifiers), produced.lowercased() == target {
+                return keyCode
+            }
+        }
+        return nil
+    }
 }
