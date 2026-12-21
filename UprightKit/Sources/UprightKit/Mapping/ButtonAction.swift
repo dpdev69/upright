@@ -97,6 +97,7 @@ public enum DeviceAction: Codable, Hashable, Sendable {
 /// How an action is carried out.
 public enum ActionEffect: Hashable, Sendable {
     case keyCombo(KeyCombo)
+    case characterShortcut(CharacterShortcut)
     case media(MediaKey)
     case mouseButton(SyntheticMouseButton)
     case missionControl(MissionControlMode)
@@ -109,7 +110,7 @@ public enum ActionEffect: Hashable, Sendable {
     /// Posting synthetic keyboard and mouse events requires Accessibility access.
     public var requiresAccessibility: Bool {
         switch self {
-        case .keyCombo, .media, .mouseButton: return true
+        case .keyCombo, .characterShortcut, .media, .mouseButton: return true
         case .missionControl, .launchApp, .openURL, .runShortcut, .device: return false
         }
     }
@@ -118,7 +119,7 @@ public enum ActionEffect: Hashable, Sendable {
     /// up on release); everything else fires once per press.
     public var tracksButtonState: Bool {
         switch self {
-        case .keyCombo, .mouseButton: return true
+        case .keyCombo, .characterShortcut, .mouseButton: return true
         case .media(let key): return key.repeatsWhileHeld
         case .missionControl, .launchApp, .openURL, .runShortcut, .device: return false
         }
@@ -249,8 +250,10 @@ public enum SystemAction: String, Codable, CaseIterable, Hashable, Sendable, Ide
 
     public var effect: ActionEffect {
         switch self {
-        case .navigateBack: return .keyCombo(KeyCombo(keyCode: KeyCode.leftBracket, modifiers: .command))
-        case .navigateForward: return .keyCombo(KeyCombo(keyCode: KeyCode.rightBracket, modifiers: .command))
+        case .navigateBack:
+            return .characterShortcut(CharacterShortcut(character: "[", modifiers: .command, fallbackKeyCode: KeyCode.leftBracket, allowsLocalization: true))
+        case .navigateForward:
+            return .characterShortcut(CharacterShortcut(character: "]", modifiers: .command, fallbackKeyCode: KeyCode.rightBracket, allowsLocalization: true))
         case .previousTab: return .keyCombo(KeyCombo(keyCode: KeyCode.tab, modifiers: [.control, .shift]))
         case .nextTab: return .keyCombo(KeyCombo(keyCode: KeyCode.tab, modifiers: .control))
         case .missionControl: return .missionControl(.missionControl)
@@ -260,7 +263,8 @@ public enum SystemAction: String, Codable, CaseIterable, Hashable, Sendable, Ide
         case .spaceRight: return .keyCombo(KeyCombo(keyCode: KeyCode.rightArrow, modifiers: .control))
         case .spotlight: return .keyCombo(KeyCombo(keyCode: KeyCode.space, modifiers: .command))
         case .screenshot: return .keyCombo(KeyCombo(keyCode: KeyCode.four, modifiers: [.command, .shift]))
-        case .lockScreen: return .keyCombo(KeyCombo(keyCode: KeyCode.q, modifiers: [.control, .command]))
+        case .lockScreen:
+            return .characterShortcut(CharacterShortcut(character: "q", modifiers: [.control, .command], fallbackKeyCode: KeyCode.q))
         case .middleClick: return .mouseButton(.middle)
         case .mouseBack: return .mouseButton(.back)
         case .mouseForward: return .mouseButton(.forward)
@@ -270,10 +274,14 @@ public enum SystemAction: String, Codable, CaseIterable, Hashable, Sendable, Ide
         case .volumeUp: return .media(.volumeUp)
         case .volumeDown: return .media(.volumeDown)
         case .mute: return .media(.mute)
-        case .copy: return .keyCombo(KeyCombo(keyCode: KeyCode.c, modifiers: .command))
-        case .paste: return .keyCombo(KeyCombo(keyCode: KeyCode.v, modifiers: .command))
-        case .undo: return .keyCombo(KeyCombo(keyCode: KeyCode.z, modifiers: .command))
-        case .redo: return .keyCombo(KeyCombo(keyCode: KeyCode.z, modifiers: [.command, .shift]))
+        case .copy:
+            return .characterShortcut(CharacterShortcut(character: "c", modifiers: .command, fallbackKeyCode: KeyCode.c))
+        case .paste:
+            return .characterShortcut(CharacterShortcut(character: "v", modifiers: .command, fallbackKeyCode: KeyCode.v))
+        case .undo:
+            return .characterShortcut(CharacterShortcut(character: "z", modifiers: .command, fallbackKeyCode: KeyCode.z))
+        case .redo:
+            return .characterShortcut(CharacterShortcut(character: "z", modifiers: [.command, .shift], fallbackKeyCode: KeyCode.z))
         }
     }
 

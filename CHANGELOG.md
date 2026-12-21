@@ -4,6 +4,22 @@ All notable changes to Upright are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.1.4] - 2026-12-22
+
+### Fixed
+
+- **Built-in navigation and editing shortcuts sent US ANSI physical key codes instead of matching
+  the active keyboard layout (#33):**
+  - On non-US keyboard layouts such as German QWERTZ, **Navigation -> Back** and **Navigation ->
+    Forward** posted `0x21` and `0x1E` with `⌘`, which became `⌘ü` (unbound) and `⌘+` (Zoom In) in
+    Safari instead of navigating back and forward. The same bug affected **Undo**, **Redo**,
+    **Copy**, **Paste**, and **Lock Screen** on QWERTZ, AZERTY, Dvorak, and Turkish F layouts.
+  - Upright now resolves built-in character shortcuts against the active keyboard layout via
+    macOS automatic menu key-equivalent localization (`allowsAutomaticKeyEquivalentLocalization`)
+    and Carbon `UCKeyTranslate`, caching per input source and invalidating on layout switches.
+  - Held resolved shortcuts stay paired between press and release so switching keyboard layouts
+    mid-hold cannot leave a modifier stuck. Custom recorded keyboard shortcuts remain unchanged.
+
 ## [1.1.3] - 2026-12-07
 
 ### Fixed

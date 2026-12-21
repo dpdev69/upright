@@ -493,9 +493,15 @@ final class MappingLibraryTests: XCTestCase {
         ]))
         XCTAssertTrue(ButtonMappings.suggested(for: prototype, controls: [KnownControl.leftClick, KnownControl.rightClick, KnownControl.middleClick]).isEmpty)
         XCTAssertTrue(ButtonMappings.suggested(for: master, controls: []).isEmpty)
-        // Back is ⌘[ and Forward ⌘], as on the MX Vertical.
-        XCTAssertEqual(SystemAction.navigateBack.effect, .keyCombo(KeyCombo(keyCode: KeyCode.leftBracket, modifiers: .command)))
-        XCTAssertEqual(SystemAction.navigateForward.effect, .keyCombo(KeyCombo(keyCode: KeyCode.rightBracket, modifiers: .command)))
+        // Back is ⌘[ and Forward ⌘] (resolved against the active keyboard layout), as on the MX Vertical.
+        XCTAssertEqual(
+            SystemAction.navigateBack.effect,
+            .characterShortcut(CharacterShortcut(character: "[", modifiers: .command, fallbackKeyCode: KeyCode.leftBracket, allowsLocalization: true))
+        )
+        XCTAssertEqual(
+            SystemAction.navigateForward.effect,
+            .characterShortcut(CharacterShortcut(character: "]", modifiers: .command, fallbackKeyCode: KeyCode.rightBracket, allowsLocalization: true))
+        )
     }
 
     // MARK: Export

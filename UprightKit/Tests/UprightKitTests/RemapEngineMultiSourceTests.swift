@@ -15,8 +15,8 @@ final class RemapEngineMultiSourceTests: XCTestCase {
     private let b = DeviceAddress(link: 2, index: 2)
     private let back = KnownControl.back
     private let top = KnownControl.dpiSwitch
-    private let backCombo = ActionEffect.keyCombo(KeyCombo(keyCode: KeyCode.leftBracket, modifiers: .command))
-    private let copyCombo = ActionEffect.keyCombo(KeyCombo(keyCode: KeyCode.c, modifiers: .command))
+    private let backCombo = SystemAction.navigateBack.effect
+    private let copyCombo = SystemAction.copy.effect
     private let gestureSet = GestureSet(
         tap: .system(.copy),
         up: .system(.missionControl),
@@ -333,7 +333,7 @@ final class RemapEngineMultiSourceTests: XCTestCase {
         // Removing the provider falls back to `mappings`.
         engine.mappingsProvider = nil
         press(engine, back, on: b)
-        XCTAssertEqual(performer.log.first?.0, .keyCombo(KeyCombo(keyCode: KeyCode.v, modifiers: .command)))
+        XCTAssertEqual(performer.log.first?.0, SystemAction.paste.effect)
     }
 
     func testCompatPressedControlsIsUnion() async {
